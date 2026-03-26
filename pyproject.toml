@@ -67,5 +67,13 @@ exclude_lines = [
 [tool.hatch.build.targets.sdist]
 exclude = [
   "/.github",
+  ".gitignore",
   "/doc",
+]
+include = [
+  "/src",
+  "/_version.py",
+  "/pyproject.toml",
+  "/README.md",
+  "/LICENSE",
 ]
