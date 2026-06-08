@@ -9,6 +9,9 @@ import datetime
 
 import sys
 import inspect
+import os
+import fcntl
+import contextlib
 
 # Check if we're running on Python 3.11 or later
 if sys.version_info >= (3, 11):
@@ -33,13 +36,100 @@ import eth_abi
 
 from .wallet import Wallet
 from .ApiCommunication import ApiCommunication, ComChainABI
-from .ApiHandling import ApiHandling, Endpoint, APIErrorNoMessage
+from .ApiHandling import (
+    ApiHandling,
+    Endpoint,
+    APIError,
+    APIErrorNoMessage,
+)
 from .lib.dt import utc_ts_to_dt, utc_ts_to_local_iso, dt_to_local_iso
 
 logger = logging.getLogger(__name__)
 
 
 NONE = {}
+
+## Nonce confirmation: after sending a transaction we hold the
+## per-account lock until geth has acknowledged the transaction (it
+## becomes visible in the pool or in a block).  The timeout is
+## deliberately generous for a first deployment; the actual wait
+## duration is logged on every send so the value can be tuned from
+## real data.  See ``doc/admin.org`` task "fix gestion du nonce".
+NONCE_CONFIRM_TIMEOUT = 15 * 60  ## seconds
+NONCE_POLL_INTERVAL = 2  ## seconds between visibility polls
+
+## Why pin a node (and why a TTL):
+##
+## geth's ``pending`` nonce is *node-local*: when we send a tx to node
+## A, A's pending nonce advances immediately, but the other nodes only
+## learn about that tx once it has propagated across the cluster (gossip
+## + mempool sync), which is NOT instantaneous.  If a follow-up send for
+## the same account hit a *different* node B before propagation, B would
+## still report the OLD pending nonce -> we'd reuse a nonce / create a
+## gap.  To avoid this we pin the whole serialized chain of sends for an
+## account to a single node (stored in the lock file), so every send
+## reads a pending nonce that already reflects our previous sends.
+##
+## The TTL bounds how long that pin stays "sticky".  The lock file's
+## mtime is refreshed on every release; while sends keep happening
+## (age < TTL) we keep reusing the pinned node -- the burst stays on one
+## node, side-stepping cross-node propagation lag entirely.  Once the
+## account has been idle for longer than the TTL, any in-flight tx has
+## had ample time to propagate to every node, so it is safe to release
+## the pin and re-elect a fresh node on the next acquisition (allowing
+## normal endpoint rotation, or honoring a newly-forced endpoint).  The
+## TTL is therefore a conservative lower bound on "time for a tx to be
+## seen cluster-wide"; 5 min is generous on purpose.
+NONCE_NODE_PIN_TTL = 5 * 60  ## seconds
+
+## Acquisition of the per-account nonce lock.  We poll the lock
+## non-blocking so that contention is observable (logged) and bounded.
+## The hard timeout is set ABOVE ``NONCE_CONFIRM_TIMEOUT`` on purpose:
+## a *legitimate* holder may hold the lock for up to the confirmation
+## timeout while waiting for its own transaction to be acknowledged, so
+## we must not preempt it; only a wedged holder should ever trip this.
+NONCE_LOCK_POLL_INTERVAL = 0.5  ## seconds between acquisition attempts
+NONCE_LOCK_WARN_INTERVAL = 30  ## seconds between "still waiting" warnings
+NONCE_LOCK_TIMEOUT = NONCE_CONFIRM_TIMEOUT + 60  ## seconds, hard cap
+
+
+class NonceLockTimeout(Exception):
+    """Could not acquire the per-account nonce lock in time.
+
+    Raised when the lock for an account stays held past
+    ``NONCE_LOCK_TIMEOUT`` -- which exceeds the confirmation timeout,
+    so a healthy holder never trips it.  Hitting this means the holder
+    is wedged; we refuse to send rather than risk a nonce collision.
+    """
+
+    def __init__(self, address, waited):
+        self.address = address
+        self.waited = waited
+        super().__init__(
+            f"Could not acquire nonce lock for account 0x{address} "
+            f"after waiting {waited:.1f}s (holder appears wedged)"
+        )
+
+
+class TransactionUnconfirmed(Exception):
+    """A transaction was sent but geth never acknowledged it in time.
+
+    This is explicitly NOT a failure: the transaction may still be
+    mined later.  It signals that we could not *confirm* the send
+    within ``NONCE_CONFIRM_TIMEOUT``.  Callers MUST NOT blindly
+    re-send (that would risk a double-spend); the situation requires
+    deliberate handling.
+    """
+
+    def __init__(self, tx_hash, nonce, node, waited):
+        self.tx_hash = tx_hash
+        self.nonce = nonce
+        self.node = node
+        self.waited = waited
+        super().__init__(
+            f"Transaction 0x{tx_hash} (nonce {nonce}) not acknowledged "
+            f"by {node} after {waited:.1f}s"
+        )
 
 
 def decode_data(abi_types, data):
@@ -102,10 +192,6 @@ class Block(AddressableBridgeObject): pass
 class Pyc3l:
 
     def __init__(self, endpoint=None):
-        self._additional_nonce = 0
-
-        self._current_block = 0
-
         self._endpoint_last_usage = None
 
         if endpoint:
@@ -215,16 +301,6 @@ class Pyc3l:
         import json
         return [json.loads(r) for r in transactions]
 
-    def hasChangedBlock(self, do_reset=False):
-        new_current_block = self.getBlockNumber()
-        res = new_current_block != self._current_block
-        if do_reset:
-            self._current_block = new_current_block
-        return res
-
-    def registerCurrentBlock(self):
-        self.hasChangedBlock(do_reset=True)
-
     def read(self, fn, args, abi_return_type="int256"):
         data = {
             "ethCall": {
@@ -271,42 +347,257 @@ class Pyc3l:
             ciphered_message_from="",
             ciphered_message_to="",
     ):
-        tr_infos = self.getTrInfos(account.address)
-        gas_price = int(tr_infos["gasprice"], 0)
-        gas_price_gwei = Web3.fromWei(gas_price, "gwei")
-        nonce = int(tr_infos["nonce"], 0)
-        logger.info(f"Gas price: {gas_price!r} wei ({gas_price_gwei} gwei), Nonce: {nonce!r}")
-        transaction = {
-            "to": fn[0],
-            "value": 0,
-            "gas": 500_000,
-            "gasPrice": gas_price,
-            "nonce": self.update_nonce(nonce),
-            "data": fn[1] + data,
-            "from": account.address,
-        }
+        ## The whole nonce dance is serialized per emitting account and
+        ## pinned to a single node, so that geth's ``pending`` nonce
+        ## (which already tracks our in-flight transactions) stays a
+        ## reliable source of truth.  ``_nonce_lock`` yields a Pyc3l
+        ## instance bound to the pinned node; every API call below goes
+        ## through it.  We trust the pending nonce verbatim -- no local
+        ## arithmetic -- and only release the lock once geth has
+        ## acknowledged the transaction.  See ``doc/admin.org``.
+        with self._nonce_lock(account.address) as pyc3l:
+            tr_infos = pyc3l.getTrInfos(account.address)
+            gas_price = int(tr_infos["gasprice"], 0)
+            gas_price_gwei = Web3.fromWei(gas_price, "gwei")
+            nonce = int(tr_infos["nonce"], 0)
+            logger.info(
+                f"Gas price: {gas_price!r} wei ({gas_price_gwei} gwei), "
+                f"Nonce: {nonce!r} (geth pending, trusted)"
+            )
+            transaction = {
+                "to": fn[0],
+                "value": 0,
+                "gas": 500_000,
+                "gasPrice": gas_price,
+                "nonce": nonce,
+                "data": fn[1] + data,
+                "from": account.address,
+            }
 
-        signed = Eth.account.signTransaction(transaction, account.privateKey)
-        str_version = (
-            "0x" + str(codecs.getencoder("hex_codec")(signed.rawTransaction)[0])[2:-1]
+            signed = Eth.account.signTransaction(
+                transaction, account.privateKey
+            )
+            str_version = (
+                "0x"
+                + str(codecs.getencoder("hex_codec")(signed.rawTransaction)[0])[2:-1]
+            )
+            raw_tx = {"rawtx": str_version}
+
+            if ciphered_message_from != "":
+                raw_tx["memo_from"] = ciphered_message_from
+
+            if ciphered_message_to != "":
+                raw_tx["memo_to"] = ciphered_message_to
+
+            tx_hash = pyc3l.endpoint.api.post(data=raw_tx)
+
+            pyc3l._await_tx_visible(tx_hash, account.address, nonce)
+            return tx_hash
+
+    ## Nonce serialization (per-account lock + node pinning + confirmation)
+
+    def _nonce_lock_path(self, address):
+        """Filesystem path of the per-account nonce lock file.
+
+        Lives under ``$XDG_STATE_HOME`` (default ``~/.local/state``),
+        next to the endpoints state file, one file per account.
+        """
+        xdg_state_home = os.environ.get("XDG_STATE_HOME") or os.path.join(
+            os.path.expanduser("~"), ".local", "state"
         )
-        raw_tx = {"rawtx": str_version}
+        address = address[2:] if address.startswith("0x") else address
+        return os.path.join(
+            xdg_state_home, "pyc3l", "nonce-lock", address.lower()
+        )
 
-        if ciphered_message_from != "":
-            raw_tx["memo_from"] = ciphered_message_from
+    @contextlib.contextmanager
+    def _nonce_lock(self, address):
+        """Serialize nonce usage for ``address``, yielding a pinned Pyc3l.
 
-        if ciphered_message_to != "":
-            raw_tx["memo_to"] = ciphered_message_to
+        Key (mutual exclusion) is the account; value (file content) is
+        the elected node URL, so that every serialized sender for this
+        account talks to the *same* node and sees a consistent
+        ``pending`` nonce.  The context manager yields a fresh
+        :class:`Pyc3l` bound to that node (``Pyc3l(endpoint=url)`` has
+        no resolver, hence no rotation): the caller does the whole
+        nonce dance through that pinned instance.
 
-        return self.endpoint.api.post(data=raw_tx)
+        Node freshness is driven by the lock file's modification time:
+        on release we *touch* the file, marking the pin as just-used.
+        On acquisition, if the file was touched within
+        ``NONCE_NODE_PIN_TTL`` we reuse the node it holds (the pin is
+        "warm" -- stickiness across a contention burst); if it is
+        older (idle), we elect a fresh node and store it.  Under
+        sustained load the file is touched on every release and never
+        goes stale, so the node stays pinned for the whole burst; only
+        a genuine idle gap triggers re-election.
 
-    def update_nonce(self, nonce):
-        if not self.hasChangedBlock(do_reset=True):
-            self._additional_nonce = self._additional_nonce + 1
-            return nonce + self._additional_nonce
-        else:
-            self._additional_nonce = 0
-            return nonce
+        ``fcntl.flock`` gives same-host cross-process exclusion and is
+        released automatically by the OS if the holder dies.  The file
+        is never unlinked, so there is no orphaned-inode race to guard
+        against.  Acquisition is polled (not a silent blocking wait) so
+        contention is logged and bounded -- see
+        :meth:`_acquire_nonce_lock`.
+        """
+        path = self._nonce_lock_path(address)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+
+        fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            self._acquire_nonce_lock(fd, address)
+            node_url = self._pinned_node_url(fd)
+            try:
+                yield Pyc3l(endpoint=node_url)
+            finally:
+                ## Touch the file: keep the node pin warm for the next
+                ## (possibly already-waiting) sender.
+                os.utime(fd, None)
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            os.close(fd)
+
+    @staticmethod
+    def _acquire_nonce_lock(fd, address):
+        """Acquire the exclusive lock on ``fd``, with visibility + bound.
+
+        Unlike a bare blocking ``flock(LOCK_EX)`` (which waits silently
+        and forever), this polls the lock non-blocking so that:
+
+        - contention is *logged* (INFO on first wait, periodic WARNING
+          while still waiting),
+        - the time spent waiting is *measured* and logged on success,
+        - the wait is *bounded* by ``NONCE_LOCK_TIMEOUT`` -- past which
+          we give up with :class:`NonceLockTimeout` rather than block a
+          worker on a wedged holder.
+
+        The fast path (uncontended) takes the lock on the first attempt
+        and logs nothing.
+        """
+        t0 = time.time()
+        last_warn = t0
+        waiting = False
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except (BlockingIOError, OSError):
+                ## Lock is held by another sender for this account.
+                now = time.time()
+                waited = now - t0
+                if not waiting:
+                    waiting = True
+                    logger.info(
+                        "nonce-lock: account=0x%s held by another sender, "
+                        "waiting...",
+                        address,
+                    )
+                if waited >= NONCE_LOCK_TIMEOUT:
+                    logger.warning(
+                        "nonce-lock: account=0x%s giving up after "
+                        "waited=%.1fs (timeout)",
+                        address, waited,
+                    )
+                    raise NonceLockTimeout(address, waited)
+                if now - last_warn >= NONCE_LOCK_WARN_INTERVAL:
+                    last_warn = now
+                    logger.warning(
+                        "nonce-lock: account=0x%s still waiting, "
+                        "waited=%.1fs",
+                        address, waited,
+                    )
+                time.sleep(NONCE_LOCK_POLL_INTERVAL)
+                continue
+            ## Lock acquired.
+            if waiting:
+                logger.info(
+                    "nonce-lock: account=0x%s acquired after waited=%.1fs",
+                    address, time.time() - t0,
+                )
+            return
+
+    def _pinned_node_url(self, fd):
+        """Return the node URL to pin for this critical section.
+
+        Reuse the node URL stored in the lock file when the pin is
+        still warm (file touched within ``NONCE_NODE_PIN_TTL``);
+        otherwise elect a fresh node and persist its URL.  See the
+        ``NONCE_NODE_PIN_TTL`` comment for *why* (cross-node
+        propagation of geth's node-local pending nonce).
+
+        Consequence: while the pin is warm, the stored node wins even
+        over an explicitly-forced endpoint (``Pyc3l(endpoint=...)`` /
+        the CLI ``-e`` flag) -- staying on the in-flight node is what
+        keeps the pending nonce consistent.  A forced endpoint only
+        takes effect once the pin has gone cold (idle > TTL), at which
+        point any in-flight tx has propagated cluster-wide and it is
+        safe to switch.
+        """
+        os.lseek(fd, 0, os.SEEK_SET)
+        stored = os.read(fd, 4096).decode("utf-8").strip()
+        age = time.time() - os.fstat(fd).st_mtime
+        if stored and age < NONCE_NODE_PIN_TTL:
+            logger.info(
+                f"endpoint: {stored} (nonce-pinned, reused, idle {age:.0f}s)"
+            )
+            return stored
+
+        ## No pin yet, or the pin went stale (idle): elect a fresh node
+        ## through the normal rotation and persist its URL.
+        node_url = str(self.endpoint)
+        os.lseek(fd, 0, os.SEEK_SET)
+        os.ftruncate(fd, 0)
+        os.write(fd, node_url.encode("utf-8"))
+        os.fsync(fd)
+        reason = "stale" if stored else "new"
+        logger.info(f"endpoint: {node_url} (nonce-pinned, elected, {reason})")
+        return node_url
+
+    def _await_tx_visible(self, tx_hash, address, nonce):
+        """Block until geth acknowledges ``tx_hash`` (pool or block).
+
+        Polls the pinned node until the transaction becomes visible by
+        hash, or until ``NONCE_CONFIRM_TIMEOUT`` elapses.  The wait
+        duration is logged on *both* outcomes so the timeout can be
+        tuned from real data.  On timeout raises
+        :class:`TransactionUnconfirmed` (an explicit "unknown", NOT a
+        failure).
+        """
+        bare_hash = tx_hash[2:] if tx_hash.startswith("0x") else tx_hash
+        node = str(self.endpoint)
+        t0 = time.time()
+        polls = 0
+        while True:
+            polls += 1
+            if self._tx_is_visible(bare_hash):
+                waited = time.time() - t0
+                logger.info(
+                    "nonce-confirm: account=0x%s nonce=%d node=%s "
+                    "hash=0x%s waited=%.3fs polls=%d outcome=confirmed",
+                    address, nonce, node, bare_hash, waited, polls,
+                )
+                return
+            waited = time.time() - t0
+            if waited >= NONCE_CONFIRM_TIMEOUT:
+                logger.warning(
+                    "nonce-confirm: account=0x%s nonce=%d node=%s "
+                    "hash=0x%s waited=%.3fs polls=%d outcome=unconfirmed",
+                    address, nonce, node, bare_hash, waited, polls,
+                )
+                raise TransactionUnconfirmed(bare_hash, nonce, node, waited)
+            time.sleep(NONCE_POLL_INTERVAL)
+
+    def _tx_is_visible(self, bare_hash):
+        """True if geth knows ``bare_hash`` (in the pool or in a block).
+
+        An unknown transaction makes the API answer with an empty
+        error, surfaced as :class:`APIErrorNoMessage`; we treat that
+        as "not visible yet".  Any other API error is a real problem
+        and propagates.
+        """
+        try:
+            self.getTransactionInfo(bare_hash)
+            return True
+        except APIErrorNoMessage:
+            return False
 
     ## Sub-objects
 
