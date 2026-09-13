@@ -287,8 +287,7 @@ class Pyc3l:
         transaction = {
             "to": fn[0],
             "value": 0,
-            # "gas": 2500000,
-            "gas": 5000000,
+            "gas": 500_000,
             "gasPrice": gas_price,
             "nonce": self.update_nonce(nonce),
             "data": fn[1] + data,
