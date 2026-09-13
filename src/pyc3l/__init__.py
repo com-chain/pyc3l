@@ -424,7 +424,7 @@ class Pyc3l:
 
             @property
             def technicalAccounts(self):
-                return self.metadata["server"]["technicalAccounts"]
+                return self.metadata["server"].get("technicalAccounts", [])
 
         return Pyc3lCurrency(name, pyc3l_instance)
 
